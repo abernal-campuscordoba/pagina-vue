@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 const city = ref({ name: 'Madrid', country: 'España', latitude: 40.4168, longitude: -3.7038 })
+const favoriteCities = ref([])
+const favoritesError = ref('')
 const popularCities = [
   { name: 'Madrid', country: 'España', latitude: 40.4168, longitude: -3.7038 },
   { name: 'Barcelona', country: 'España', latitude: 41.3874, longitude: 2.1686 },
@@ -22,6 +24,61 @@ const error = ref('')
 const unit = ref('C')
 let suggestionTimer
 let suggestionRequestId = 0
+
+function cityKey(name) {
+  return name.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es')
+}
+
+function sameCity(first, second) {
+  return cityKey(first.name) === cityKey(second.name)
+    || (first.latitude === second.latitude && first.longitude === second.longitude)
+}
+
+function readFavoriteCities() {
+  try {
+    const stored = JSON.parse(localStorage.getItem('cielo-favorite-cities') ?? '[]')
+    if (!Array.isArray(stored)) throw new Error('El formato de favoritos no es válido.')
+
+    return stored.reduce((cities, candidate) => {
+      if (
+        !candidate
+        || typeof candidate.name !== 'string'
+        || !candidate.name.trim()
+        || !Number.isFinite(candidate.latitude)
+        || !Number.isFinite(candidate.longitude)
+      ) return cities
+
+      const location = {
+        name: candidate.name.trim(),
+        country: typeof candidate.country === 'string' ? candidate.country : '',
+        latitude: candidate.latitude,
+        longitude: candidate.longitude,
+      }
+      if (!cities.some((savedCity) => sameCity(savedCity, location))) cities.push(location)
+      return cities
+    }, [])
+  } catch (caughtError) {
+    favoritesError.value = caughtError instanceof Error
+      ? `No se pudieron cargar los favoritos: ${caughtError.message}`
+      : 'No se pudieron cargar los favoritos.'
+    return []
+  }
+}
+
+favoriteCities.value = readFavoriteCities()
+
+const isFavorite = computed(() => favoriteCities.value.some((favorite) => sameCity(favorite, city.value)))
+
+watch(favoriteCities, (cities) => {
+  try {
+    localStorage.setItem('cielo-favorite-cities', JSON.stringify(cities))
+    favoritesError.value = ''
+  } catch (caughtError) {
+    favoritesError.value = caughtError instanceof Error
+      ? `No se pudieron guardar los favoritos: ${caughtError.message}`
+      : 'No se pudieron guardar los favoritos.'
+  }
+}, { deep: true })
 
 const conditionFor = (code) => {
   if (code === 0) return { label: 'Despejado', icon: '☀️' }
@@ -163,6 +220,18 @@ async function selectCity(location) {
   })
 }
 
+function toggleFavorite() {
+  if (isFavorite.value) {
+    favoriteCities.value = favoriteCities.value.filter((favorite) => !sameCity(favorite, city.value))
+    return
+  }
+  favoriteCities.value.push({ ...city.value })
+}
+
+function removeFavorite(location) {
+  favoriteCities.value = favoriteCities.value.filter((favorite) => !sameCity(favorite, location))
+}
+
 async function searchCity() {
   const query = search.value.trim()
   if (!query) return
@@ -278,7 +347,55 @@ onMounted(() => loadWeather(city.value))
             <h1>El cielo de <span>{{ city.name }}</span><span class="title-period">.</span></h1>
             <p class="intro">Todo lo que necesitas saber antes de salir.</p>
           </div>
-          <div class="location-chip"><span>⌖</span>{{ city.name }}<span v-if="city.country" class="country">{{ city.country }}</span></div>
+          <div class="location-actions">
+            <div class="location-chip"><span>⌖</span>{{ city.name }}<span v-if="city.country" class="country">{{ city.country }}</span></div>
+            <button
+              class="favorite-toggle"
+              :class="{ 'is-favorite': isFavorite }"
+              type="button"
+              :aria-pressed="isFavorite"
+              :aria-label="isFavorite ? `Quitar ${city.name} de favoritos` : `Añadir ${city.name} a favoritos`"
+              :disabled="loading"
+              @click="toggleFavorite"
+            >
+              <span aria-hidden="true">{{ isFavorite ? '★' : '☆' }}</span>
+              {{ isFavorite ? 'En favoritos' : 'Añadir favorito' }}
+            </button>
+          </div>
+        </section>
+
+        <section class="favorites-section" aria-labelledby="favorites-title">
+          <div class="favorites-heading">
+            <div><p class="eyebrow">TUS CIUDADES</p><h2 id="favorites-title">Favoritos</h2></div>
+            <span class="favorites-count">{{ favoriteCities.length }}</span>
+          </div>
+          <p v-if="favoritesError" class="favorites-error" role="alert">{{ favoritesError }}</p>
+          <p v-else-if="!favoriteCities.length" class="favorites-empty">Guarda una ciudad para tener su clima a mano.</p>
+          <div v-else class="favorites-list">
+            <div v-for="favorite in favoriteCities" :key="`${favorite.latitude},${favorite.longitude}`" class="favorite-item">
+              <button
+                class="favorite-city"
+                type="button"
+                :aria-current="sameCity(city, favorite) ? 'location' : undefined"
+                @click="selectCity(favorite)"
+              >
+                <span class="favorite-star" aria-hidden="true">★</span>
+                <span class="favorite-city-copy">
+                  <strong>{{ favorite.name }}</strong>
+                  <small>{{ favorite.country || 'Ciudad guardada' }}</small>
+                </span>
+                <span v-if="sameCity(city, favorite) && weather" class="favorite-temperature">
+                  {{ displayTemperature(weather.temperature_2m) }}°
+                </span>
+              </button>
+              <button
+                class="favorite-remove"
+                type="button"
+                :aria-label="`Eliminar ${favorite.name} de favoritos`"
+                @click="removeFavorite(favorite)"
+              >×</button>
+            </div>
+          </div>
         </section>
 
         <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
@@ -468,6 +585,32 @@ h1 > span:first-child { color: #39765b; }
 .location-chip { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; padding: 8px 11px; border: 1px solid #e6ece7; border-radius: 20px; background: #fbfcfa; color: #4b6255; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .location-chip > span:first-child { color: #70a887; font-size: 15px; }
 .country { padding-left: 8px; border-left: 1px solid #e4e9e5; color: #9aa69e; font-size: 10px; font-weight: 400; }
+.location-actions { display: flex; align-items: center; gap: 9px; }
+.favorite-toggle { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; padding: 8px 11px; border: 1px solid #e6ece7; border-radius: 20px; color: #5f7568; background: #fbfcfa; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.favorite-toggle:hover:not(:disabled) { border-color: #e7d8aa; background: #fffaf0; }
+.favorite-toggle.is-favorite { border-color: #eadcae; color: #987437; background: #fff9e9; }
+.favorite-toggle > span { color: #c29a4f; font-size: 15px; line-height: 1; }
+.favorite-toggle:disabled { cursor: wait; opacity: .65; }
+.favorites-section { margin-bottom: 18px; padding: 16px 19px; border: 1px solid #e8eeea; border-radius: 14px; background: #fcfdfb; }
+.favorites-heading { display: flex; align-items: center; gap: 9px; margin-bottom: 11px; }
+.favorites-heading .eyebrow { margin-bottom: 4px; font-size: 8px; }
+.favorites-heading h2 { margin: 0; color: #24463a; font: 700 14px Manrope, sans-serif; letter-spacing: -.3px; }
+.favorites-count { display: grid; width: 21px; height: 21px; place-items: center; border-radius: 50%; color: #648371; background: #edf4ee; font-size: 10px; font-weight: 700; }
+.favorites-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.favorite-item { display: flex; align-items: stretch; min-width: 175px; max-width: 240px; flex: 1 1 175px; overflow: hidden; border: 1px solid #edf1ed; border-radius: 10px; background: #fff; }
+.favorite-city { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; padding: 9px 10px; border: 0; color: #40564b; background: transparent; text-align: left; }
+.favorite-city:hover { background: #f5f8f4; }
+.favorite-star { color: #c29a4f; font-size: 14px; }
+.favorite-city-copy { display: grid; min-width: 0; flex: 1; gap: 2px; }
+.favorite-city-copy strong, .favorite-city-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.favorite-city-copy strong { color: #385044; font-size: 11px; font-weight: 600; }
+.favorite-city-copy small { color: #99a59d; font-size: 9px; }
+.favorite-temperature { color: #52665c; font-size: 12px; }
+.favorite-remove { width: 33px; flex: 0 0 auto; border: 0; border-left: 1px solid #edf1ed; color: #a0aaa4; background: transparent; font-size: 19px; }
+.favorite-remove:hover { color: #a14d3b; background: #fff5f1; }
+.favorites-empty { margin: 0; color: #8d9992; font-size: 11px; }
+.favorites-error { margin: 0; color: #9c4a34; font-size: 11px; }
+.favorite-toggle:focus-visible, .favorite-city:focus-visible, .favorite-remove:focus-visible { outline: 2px solid #77a88a; outline-offset: -2px; }
 .error-banner { margin: 0 0 18px; padding: 11px 14px; border: 1px solid #f1d2c8; border-radius: 9px; color: #9c4a34; background: #fff5f1; font-size: 12px; }
 .overview-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(300px, .9fr); gap: 16px; }
 .current-card { position: relative; min-height: 285px; overflow: hidden; padding: 23px 26px 0; border-radius: 16px; background: #e4f2e8; }
@@ -601,6 +744,11 @@ h1 > span:first-child { color: #39765b; }
   .greeting-row { align-items: flex-start; }
   .greeting-row h1 { font-size: 25px; }
   .intro { max-width: 225px; font-size: 11px; }
+  .location-actions { align-items: flex-end; flex-direction: column; gap: 5px; }
+  .location-chip, .favorite-toggle { margin-bottom: 0; }
+  .favorite-toggle { padding: 7px 8px; font-size: 9px; }
+  .favorites-section { padding: 14px 12px; }
+  .favorite-item { min-width: 145px; }
   .location-chip { gap: 5px; padding: 7px 8px; font-size: 10px; }
   .country { display: none; }
   .current-card { min-height: 256px; padding: 20px 18px 0; }
