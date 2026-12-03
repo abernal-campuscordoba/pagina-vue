@@ -1,14 +1,27 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 const city = ref({ name: 'Madrid', country: 'España', latitude: 40.4168, longitude: -3.7038 })
+const popularCities = [
+  { name: 'Madrid', country: 'España', latitude: 40.4168, longitude: -3.7038 },
+  { name: 'Barcelona', country: 'España', latitude: 41.3874, longitude: 2.1686 },
+  { name: 'Sevilla', country: 'España', latitude: 37.3891, longitude: -5.9845 },
+  { name: 'París', country: 'Francia', latitude: 48.8566, longitude: 2.3522 },
+  { name: 'Ciudad de México', country: 'México', latitude: 19.4326, longitude: -99.1332 },
+  { name: 'Tokio', country: 'Japón', latitude: 35.6762, longitude: 139.6503 },
+]
 const weather = ref(null)
 const hourly = ref([])
 const daily = ref([])
 const search = ref('')
+const suggestions = ref([])
+const searching = ref(false)
+const searchError = ref('')
 const loading = ref(true)
 const error = ref('')
 const unit = ref('C')
+let suggestionTimer
+let suggestionRequestId = 0
 
 const conditionFor = (code) => {
   if (code === 0) return { label: 'Despejado', icon: '☀️' }
@@ -62,6 +75,40 @@ function temperatureRange(day) {
   }
 }
 
+watch(search, (value) => {
+  clearTimeout(suggestionTimer)
+  const query = value.trim()
+  suggestions.value = []
+  searchError.value = ''
+
+  if (query.length < 2) {
+    searching.value = false
+    suggestionRequestId += 1
+    return
+  }
+
+  searching.value = true
+  const requestId = ++suggestionRequestId
+  suggestionTimer = setTimeout(async () => {
+    try {
+      const params = new URLSearchParams({ name: query, count: '6', language: 'es', format: 'json' })
+      const response = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${params}`)
+      if (!response.ok) throw new Error('No se pudieron cargar las ciudades.')
+      const data = await response.json()
+      if (requestId !== suggestionRequestId) return
+      suggestions.value = data.results ?? []
+      if (!suggestions.value.length) searchError.value = `No encontramos "${query}".`
+    } catch (caughtError) {
+      if (requestId !== suggestionRequestId) return
+      searchError.value = caughtError instanceof Error ? caughtError.message : 'No se pudieron cargar las ciudades.'
+    } finally {
+      if (requestId === suggestionRequestId) searching.value = false
+    }
+  }, 300)
+})
+
+onBeforeUnmount(() => clearTimeout(suggestionTimer))
+
 async function loadWeather(location) {
   loading.value = true
   error.value = ''
@@ -103,9 +150,26 @@ async function loadWeather(location) {
   }
 }
 
+async function selectCity(location) {
+  suggestionRequestId += 1
+  search.value = ''
+  suggestions.value = []
+  searchError.value = ''
+  await loadWeather({
+    name: location.name,
+    country: location.country ?? '',
+    latitude: location.latitude,
+    longitude: location.longitude,
+  })
+}
+
 async function searchCity() {
   const query = search.value.trim()
   if (!query) return
+  if (suggestions.value.length) {
+    await selectCity(suggestions.value[0])
+    return
+  }
   loading.value = true
   error.value = ''
   try {
@@ -114,14 +178,7 @@ async function searchCity() {
     if (!response.ok) throw new Error('No se pudo buscar la ciudad.')
     const data = await response.json()
     if (!data.results?.length) throw new Error(`No encontramos "${query}". Prueba con otra ciudad.`)
-    const result = data.results[0]
-    await loadWeather({
-      name: result.name,
-      country: result.country ?? '',
-      latitude: result.latitude,
-      longitude: result.longitude,
-    })
-    search.value = ''
+    await selectCity(data.results[0])
   } catch (caughtError) {
     error.value = caughtError instanceof Error ? caughtError.message : 'Ha ocurrido un error al buscar la ciudad.'
     loading.value = false
@@ -145,11 +202,19 @@ onMounted(() => loadWeather(city.value))
         <a class="nav-link" href="#pronostico"><span class="nav-icon">▤</span> Pronóstico</a>
       </nav>
 
-      <div class="side-label saved-label">TUS CIUDADES</div>
-      <button class="saved-city selected" type="button" @click="loadWeather({ name: 'Madrid', country: 'España', latitude: 40.4168, longitude: -3.7038 })">
+      <div class="side-label saved-label">ELIGE UNA CIUDAD</div>
+      <button
+        v-for="popularCity in popularCities"
+        :key="popularCity.name"
+        class="saved-city"
+        :class="{ selected: city.name === popularCity.name }"
+        :aria-pressed="city.name === popularCity.name"
+        type="button"
+        @click="selectCity(popularCity)"
+      >
         <span class="city-pin">●</span>
-        <span class="saved-city-name">Madrid</span>
-        <span v-if="city.name === 'Madrid' && weather" class="saved-city-temp">{{ displayTemperature(weather.temperature_2m) }}°</span>
+        <span class="saved-city-name">{{ popularCity.name }}</span>
+        <span v-if="city.name === popularCity.name && weather" class="saved-city-temp">{{ displayTemperature(weather.temperature_2m) }}°</span>
       </button>
       <p class="sidebar-note">Busca cualquier ciudad del mundo para consultar su tiempo.</p>
 
@@ -164,11 +229,42 @@ onMounted(() => loadWeather(city.value))
     <main class="main-content">
       <header class="topbar">
         <div class="breadcrumb"><span>MI ESPACIO</span><span class="breadcrumb-slash">/</span><strong>El tiempo</strong></div>
-        <form class="search-form" role="search" @submit.prevent="searchCity">
-          <span class="search-icon" aria-hidden="true">⌕</span>
-          <input v-model="search" type="search" placeholder="Buscar ciudad..." aria-label="Buscar ciudad" />
-          <kbd>↵</kbd>
-        </form>
+        <div class="search-wrap">
+          <form class="search-form" role="search" @submit.prevent="searchCity">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input
+              v-model="search"
+              type="search"
+              placeholder="Buscar ciudad..."
+              aria-label="Buscar ciudad"
+              aria-autocomplete="list"
+              aria-controls="city-options"
+              :aria-expanded="search.trim().length > 1"
+              @keydown.esc="search = ''"
+            />
+            <kbd>↵</kbd>
+          </form>
+          <div v-if="search.trim().length > 1" id="city-options" class="city-results" role="listbox" aria-label="Ciudades disponibles">
+            <p v-if="searching" class="city-message">Buscando ciudades…</p>
+            <p v-else-if="searchError" class="city-message">{{ searchError }}</p>
+            <button
+              v-for="option in suggestions"
+              :key="`${option.id}-${option.latitude}-${option.longitude}`"
+              class="city-option"
+              type="button"
+              role="option"
+              :aria-selected="city.name === option.name && city.country === option.country"
+              @click="selectCity(option)"
+            >
+              <span class="option-pin">⌖</span>
+              <span class="option-copy">
+                <strong>{{ option.name }}</strong>
+                <small>{{ [option.admin1, option.country].filter(Boolean).join(', ') }}</small>
+              </span>
+              <span class="option-arrow">↗</span>
+            </button>
+          </div>
+        </div>
         <div class="unit-toggle" aria-label="Unidad de temperatura">
           <button :class="{ chosen: unit === 'C' }" type="button" aria-label="Mostrar Celsius" @click="unit = 'C'">°C</button>
           <button :class="{ chosen: unit === 'F' }" type="button" aria-label="Mostrar Fahrenheit" @click="unit = 'F'">°F</button>
@@ -312,7 +408,7 @@ a { color: inherit; text-decoration: none; }
 
 .sidebar {
   position: fixed; inset: 0 auto 0 0; z-index: 2; display: flex; flex-direction: column;
-  width: 246px; padding: 34px 22px 22px; background: #fbfcfa; border-right: 1px solid #e8eeea;
+  width: 246px; overflow-y: auto; padding: 34px 22px 22px; background: #fbfcfa; border-right: 1px solid #e8eeea;
 }
 .brand { display: flex; align-items: center; gap: 10px; margin: 0 0 58px 8px; color: #173c36; font: 800 24px Manrope, sans-serif; letter-spacing: -1.5px; }
 .brand-mark { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 12px; background: #d7eee3; color: #29795e; font-size: 23px; }
@@ -323,11 +419,11 @@ a { color: inherit; text-decoration: none; }
 .nav-link { display: flex; align-items: center; gap: 13px; padding: 12px 13px; border-radius: 10px; color: #74837d; font-size: 13px; font-weight: 600; transition: .2s ease; }
 .nav-link:hover, .nav-link.active { background: #eaf4ee; color: #28694f; }
 .nav-icon { width: 18px; font-size: 17px; text-align: center; }
-.saved-label { margin-top: 40px; }
-.saved-city { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 11px; border: 0; border-radius: 10px; background: transparent; color: #394b44; text-align: left; }
+.saved-label { margin-top: 32px; }
+.saved-city { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 11px; border: 0; border-radius: 10px; background: transparent; color: #394b44; text-align: left; }
 .saved-city:hover, .saved-city.selected { background: #f0f5f1; }
 .city-pin { color: #69a785; font-size: 10px; }
-.saved-city-name { flex: 1; font-size: 13px; font-weight: 600; }
+.saved-city-name { flex: 1; font-size: 12px; font-weight: 600; }
 .saved-city-temp { color: #52665c; font-size: 13px; }
 .sidebar-note { max-width: 180px; margin: 12px 8px; color: #98a39e; font-size: 11px; line-height: 1.65; }
 .sidebar-bottom { margin-top: auto; padding: 20px 16px 18px; border-radius: 14px; background: #f2f7f1; }
@@ -343,11 +439,21 @@ a { color: inherit; text-decoration: none; }
 .breadcrumb > span:first-child { color: #9aa59f; font-size: 9px; font-weight: 700; letter-spacing: 1.1px; }
 .breadcrumb-slash { color: #ccd4cf; }
 .breadcrumb strong { color: #40564b; font-weight: 600; }
-.search-form { display: flex; align-items: center; gap: 10px; width: min(320px, 40vw); height: 38px; margin-left: auto; padding: 0 11px; border: 1px solid #e5ebe6; border-radius: 9px; background: #fff; }
+.search-wrap { position: relative; width: min(320px, 40vw); margin-left: auto; }
+.search-form { display: flex; align-items: center; gap: 10px; width: 100%; height: 38px; padding: 0 11px; border: 1px solid #e5ebe6; border-radius: 9px; background: #fff; }
 .search-icon { color: #82948a; font-size: 24px; line-height: 1; transform: rotate(-20deg); }
 .search-form input { width: 100%; min-width: 0; border: 0; outline: 0; color: #34493e; background: transparent; font-size: 12px; }
 .search-form input::placeholder { color: #a4aea8; }
 kbd { padding: 2px 6px; border: 1px solid #e8eeea; border-radius: 4px; color: #a1aca5; font-size: 10px; }
+.city-results { position: absolute; top: calc(100% + 8px); right: 0; left: 0; z-index: 5; overflow: hidden; margin: 0; padding: 5px; border: 1px solid #e5ebe6; border-radius: 11px; background: #fff; box-shadow: 0 12px 32px #18382b1a; }
+.city-option { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px; border: 0; border-radius: 7px; color: #40564b; background: transparent; text-align: left; }
+.city-option:hover, .city-option[aria-selected="true"] { background: #f0f6f1; }
+.option-pin { display: grid; width: 27px; height: 27px; flex: 0 0 auto; place-items: center; border-radius: 8px; color: #5d9272; background: #eaf4ed; font-size: 17px; }
+.option-copy { display: grid; flex: 1; gap: 2px; min-width: 0; }
+.option-copy strong { overflow: hidden; color: #385044; font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.option-copy small { overflow: hidden; color: #99a59d; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.option-arrow { color: #9bab9f; font-size: 13px; }
+.city-message { margin: 0; padding: 13px 10px; color: #86958c; font-size: 11px; }
 .unit-toggle { display: flex; padding: 3px; border: 1px solid #e5ebe6; border-radius: 8px; background: #fff; }
 .unit-toggle button { width: 34px; height: 28px; border: 0; border-radius: 5px; color: #87958d; background: transparent; font-size: 11px; }
 .unit-toggle button.chosen { color: #326d50; background: #eaf4ed; font-weight: 700; }
@@ -459,7 +565,7 @@ h1 > span:first-child { color: #39765b; }
   .week-row { grid-template-columns: 60px 48px 27px minmax(75px, 1fr) 47px 30px minmax(45px, .8fr) 30px; gap: 6px; }
 }
 @media (max-width: 780px) {
-  .sidebar { position: static; width: 100%; height: auto; flex-direction: row; align-items: center; padding: 12px 20px; border-right: 0; border-bottom: 1px solid #e8eeea; }
+  .sidebar { position: static; width: 100%; height: auto; overflow: visible; flex-direction: row; align-items: center; padding: 12px 20px; border-right: 0; border-bottom: 1px solid #e8eeea; }
   .brand { margin: 0 auto 0 0; font-size: 21px; }
   .brand-mark { width: 30px; height: 30px; }
   .side-label, .saved-label, .saved-city, .sidebar-note, .sidebar-bottom, .sidebar-credit { display: none; }
@@ -469,7 +575,8 @@ h1 > span:first-child { color: #39765b; }
   .main-content { margin-left: 0; }
   .topbar { height: 62px; padding: 0 20px; }
   .breadcrumb { display: none; }
-  .search-form { width: auto; flex: 1; margin-left: 0; }
+  .search-wrap { width: auto; flex: 1; margin-left: 0; }
+  .search-form { width: 100%; }
   .dashboard { padding: 30px 20px 22px; }
   .overview-grid { grid-template-columns: 1fr; }
   .current-card { min-height: 270px; }
