@@ -1,7 +1,44 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-const city = ref({ name: 'Madrid', country: 'España', latitude: 40.4168, longitude: -3.7038 })
+const defaultCity = { name: 'Madrid', country: 'España', latitude: 40.4168, longitude: -3.7038 }
+const locationNotice = ref('')
+const locationLoading = ref(false)
+
+function readSelectedCity() {
+  try {
+    const stored = localStorage.getItem('cielo-selected-city')
+    if (!stored) return null
+    const location = JSON.parse(stored)
+    if (
+      typeof location?.name !== 'string'
+      || !location.name.trim()
+      || !Number.isFinite(location.latitude)
+      || location.latitude < -90
+      || location.latitude > 90
+      || !Number.isFinite(location.longitude)
+      || location.longitude < -180
+      || location.longitude > 180
+    ) throw new Error('Los datos de la ciudad guardada no son válidos.')
+
+    return {
+      name: location.name.trim(),
+      country: typeof location.country === 'string' ? location.country : '',
+      region: typeof location.region === 'string' ? location.region : '',
+      latitude: location.latitude,
+      longitude: location.longitude,
+      geolocated: location.geolocated === true || location.name === 'Mi ubicación',
+    }
+  } catch (caughtError) {
+    locationNotice.value = caughtError instanceof Error
+      ? `No se pudo recuperar la ciudad guardada: ${caughtError.message}`
+      : 'No se pudo recuperar la ciudad guardada.'
+    return null
+  }
+}
+
+const savedCity = readSelectedCity()
+const city = ref(savedCity ?? defaultCity)
 const favoriteCities = ref([])
 const favoritesError = ref('')
 const popularCities = [
@@ -22,6 +59,15 @@ const searchError = ref('')
 const loading = ref(true)
 const error = ref('')
 const unit = ref('C')
+const recommendationMetrics = computed(() => ({
+  temperature: weather.value?.temperature_2m,
+  precipitation: weather.value?.precipitation ?? 0,
+  rainProbability: hourly.value[0]?.precipitation ?? daily.value[0]?.precipitation ?? 0,
+  windSpeed: weather.value?.wind_speed_10m ?? 0,
+  windGusts: weather.value?.wind_gusts_10m ?? 0,
+  humidity: weather.value?.relative_humidity_2m ?? 0,
+  uvIndex: weather.value?.uv_index ?? 0,
+}))
 let suggestionTimer
 let suggestionRequestId = 0
 
@@ -51,6 +97,7 @@ function readFavoriteCities() {
       const location = {
         name: candidate.name.trim(),
         country: typeof candidate.country === 'string' ? candidate.country : '',
+        region: typeof candidate.region === 'string' ? candidate.region : '',
         latitude: candidate.latitude,
         longitude: candidate.longitude,
       }
@@ -102,6 +149,70 @@ const displayTemperature = (value) => {
 }
 const temperatureUnit = computed(() => `°${unit.value}`)
 const currentCondition = computed(() => conditionFor(weather.value?.weather_code ?? 1))
+const weatherKind = computed(() => {
+  const code = weather.value?.weather_code
+  if (code === 0) return 'clear'
+  if ([1, 2, 3].includes(code)) return 'cloud'
+  if ([45, 48].includes(code)) return 'fog'
+  if ([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82].includes(code)) return 'rain'
+  if ([71, 73, 75, 77, 85, 86].includes(code)) return 'snow'
+  if ([95, 96, 99].includes(code)) return 'storm'
+  return 'cloud'
+})
+const isDaytime = computed(() => {
+  if (weather.value?.is_day != null) return weather.value.is_day === 1
+  const now = new Date()
+  const sunrise = daily.value[0]?.sunrise
+  const sunset = daily.value[0]?.sunset
+  if (sunrise && sunset) return now >= new Date(sunrise) && now < new Date(sunset)
+  return now.getHours() >= 6 && now.getHours() < 18
+})
+const weatherTheme = computed(() => `theme-${weatherKind.value}-${isDaytime.value ? 'day' : 'night'}`)
+const recommendations = computed(() => {
+  if (!weather.value) return []
+
+  const { temperature, precipitation, rainProbability, windSpeed, windGusts, humidity, uvIndex } = recommendationMetrics.value
+  const tips = []
+  if (rainProbability >= 35 || precipitation > 0) {
+    tips.push({ icon: '☂', title: 'Paraguas a mano', detail: 'Hay posibilidad de lluvia durante las próximas horas.', tone: 'rain-tip' })
+  }
+  if (uvIndex >= 6) {
+    tips.push({ icon: '☀', title: 'Protege tu piel', detail: `Índice UV alto (${Math.round(uvIndex)}): usa protector solar y busca sombra.`, tone: 'sun-tip' })
+  }
+  if (temperature >= 32) {
+    tips.push({ icon: '♨', title: 'Calor intenso', detail: 'Hidrátate con frecuencia y evita el sol en las horas centrales.', tone: 'heat-tip' })
+  } else if (temperature >= 27) {
+    tips.push({ icon: '💧', title: 'Mantente hidratado', detail: 'El calor aprieta; lleva agua si vas a estar fuera.', tone: 'heat-tip' })
+  } else if (temperature <= 5) {
+    tips.push({ icon: '❄', title: 'Abrígate bien', detail: 'La temperatura es baja: añade una capa antes de salir.', tone: 'cold-tip' })
+  }
+  if (windSpeed >= 35 || windGusts >= 50) {
+    tips.push({ icon: '↗', title: 'Viento fuerte', detail: 'Asegura objetos ligeros y ten cuidado en zonas expuestas.', tone: 'wind-tip' })
+  } else if (windSpeed >= 25 || windGusts >= 35) {
+    tips.push({ icon: '↗', title: 'Rachas de viento', detail: 'Puede haber rachas; sujeta bien sombreros y objetos ligeros.', tone: 'wind-tip' })
+  }
+  if (
+    tips.length < 4
+    && isDaytime.value
+    && temperature >= 16
+    && temperature <= 25
+    && windSpeed < 20
+    && rainProbability < 35
+    && precipitation === 0
+  ) {
+    tips.push({ icon: '✳', title: 'Buen día para salir', detail: 'El tiempo acompaña para caminar o hacer deporte al aire libre.', tone: 'outdoor-tip' })
+  }
+  if (tips.length < 2) {
+    const humidityTip = humidity >= 80
+      ? { title: 'Humedad elevada', detail: 'Elige ropa transpirable y mantente hidratado.' }
+      : humidity <= 35
+        ? { title: 'Ambiente seco', detail: 'Bebe agua con regularidad y cuida la hidratación.' }
+        : { title: 'Humedad equilibrada', detail: `Con ${Math.round(humidity)}% de humedad, el ambiente es agradable.` }
+    tips.push({ icon: '◌', ...humidityTip, tone: 'humidity-tip' })
+  }
+
+  return tips.slice(0, 4)
+})
 const windDirection = computed(() => {
   const directions = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO']
   return directions[Math.round((weather.value?.wind_direction_10m ?? 0) / 45) % 8]
@@ -166,14 +277,24 @@ watch(search, (value) => {
 
 onBeforeUnmount(() => clearTimeout(suggestionTimer))
 
-async function loadWeather(location) {
+function saveSelectedCity(location) {
+  try {
+    localStorage.setItem('cielo-selected-city', JSON.stringify(location))
+  } catch (caughtError) {
+    locationNotice.value = caughtError instanceof Error
+      ? `No se pudo guardar la ciudad seleccionada: ${caughtError.message}`
+      : 'No se pudo guardar la ciudad seleccionada en este navegador.'
+  }
+}
+
+async function loadWeather(location, { persist = true } = {}) {
   loading.value = true
   error.value = ''
   try {
     const params = new URLSearchParams({
       latitude: location.latitude,
       longitude: location.longitude,
-      current: 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m',
+      current: 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index',
       hourly: 'temperature_2m,precipitation_probability,weather_code',
       daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset',
       timezone: 'auto',
@@ -200,8 +321,11 @@ async function loadWeather(location) {
       sunset: data.daily.sunset[index],
     }))
     city.value = location
+    if (persist) saveSelectedCity(location)
+    return true
   } catch (caughtError) {
     error.value = caughtError instanceof Error ? caughtError.message : 'Ha ocurrido un error al consultar el tiempo.'
+    return false
   } finally {
     loading.value = false
   }
@@ -212,12 +336,110 @@ async function selectCity(location) {
   search.value = ''
   suggestions.value = []
   searchError.value = ''
+  locationNotice.value = ''
   await loadWeather({
     name: location.name,
     country: location.country ?? '',
+    region: location.region ?? location.admin1 ?? '',
     latitude: location.latitude,
     longitude: location.longitude,
   })
+}
+
+async function resolveLocationName(latitude, longitude) {
+  try {
+    const params = new URLSearchParams({
+      lat: latitude,
+      lon: longitude,
+      format: 'jsonv2',
+      zoom: '14',
+      addressdetails: '1',
+      'accept-language': 'es',
+    })
+    const response = await fetch(`https://nominatim.openstreetmap.org/reverse?${params}`)
+    if (!response.ok) throw new Error('El servicio de mapas no pudo identificar la dirección.')
+
+    const data = await response.json()
+    const address = data.address ?? {}
+    const name = address.city
+      || address.town
+      || address.village
+      || address.municipality
+      || address.hamlet
+      || address.locality
+      || data.name
+    if (typeof name !== 'string' || !name.trim()) throw new Error('No se encontró una localidad para estas coordenadas.')
+
+    const region = [
+      address.neighbourhood,
+      address.suburb,
+      address.city_district,
+      address.quarter,
+      address.hamlet,
+      address.county,
+      address.state_district,
+      address.village,
+      address.town,
+      address.municipality,
+      address.province,
+      address.state,
+    ].find((candidate) => typeof candidate === 'string' && candidate.trim() && cityKey(candidate) !== cityKey(name))
+
+    return {
+      name: name.trim(),
+      region: region ?? '',
+      country: address.country ?? '',
+      geolocated: true,
+    }
+  } catch (caughtError) {
+    locationNotice.value = caughtError instanceof Error
+      ? `No se pudo identificar la zona exacta: ${caughtError.message}`
+      : 'No se pudo identificar la zona exacta de tu ubicación.'
+    return { name: 'Zona cercana', region: '', country: '', geolocated: true }
+  }
+}
+
+async function useMyLocation(fallbackToDefault = false) {
+  if (locationLoading.value) return
+  locationNotice.value = ''
+  locationLoading.value = true
+
+  try {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      const unsupportedError = new Error('Tu navegador no admite la geolocalización.')
+      unsupportedError.code = 0
+      throw unsupportedError
+    }
+
+    const position = await new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, {
+        enableHighAccuracy: false,
+        maximumAge: 600000,
+        timeout: 10000,
+      })
+    })
+    const location = await resolveLocationName(position.coords.latitude, position.coords.longitude)
+    const loaded = await loadWeather({ ...location, latitude: position.coords.latitude, longitude: position.coords.longitude })
+    if (!loaded) {
+      locationNotice.value = 'No se pudo consultar el clima de tu ubicación.'
+      if (fallbackToDefault) await loadWeather(defaultCity, { persist: false })
+    }
+  } catch (caughtError) {
+    if (caughtError?.code === 1) {
+      locationNotice.value = 'Permiso de ubicación denegado. Puedes elegir una ciudad desde el buscador.'
+    } else if (caughtError?.code === 3) {
+      locationNotice.value = 'La ubicación tardó demasiado. Comprueba tu conexión e inténtalo de nuevo.'
+    } else if (caughtError?.code === 2) {
+      locationNotice.value = 'No se pudo determinar tu ubicación. Puedes elegir una ciudad desde el buscador.'
+    } else {
+      locationNotice.value = caughtError instanceof Error
+        ? caughtError.message
+        : 'No se pudo obtener tu ubicación.'
+    }
+    if (fallbackToDefault) await loadWeather(defaultCity, { persist: false })
+  } finally {
+    locationLoading.value = false
+  }
 }
 
 function toggleFavorite() {
@@ -235,6 +457,7 @@ function removeFavorite(location) {
 async function searchCity() {
   const query = search.value.trim()
   if (!query) return
+  locationNotice.value = ''
   if (suggestions.value.length) {
     await selectCity(suggestions.value[0])
     return
@@ -254,11 +477,22 @@ async function searchCity() {
   }
 }
 
-onMounted(() => loadWeather(city.value))
+onMounted(() => {
+  if (savedCity) {
+    if (savedCity.geolocated) {
+      resolveLocationName(savedCity.latitude, savedCity.longitude)
+        .then((location) => loadWeather({ ...savedCity, ...location }))
+    } else {
+      loadWeather(savedCity)
+    }
+    return
+  }
+  useMyLocation(true)
+})
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="weatherTheme">
     <aside class="sidebar">
       <a class="brand" href="#" aria-label="Cielo, inicio">
         <span class="brand-mark">✳</span>
@@ -334,6 +568,17 @@ onMounted(() => loadWeather(city.value))
             </button>
           </div>
         </div>
+        <button
+          class="location-button"
+          type="button"
+          :disabled="loading || locationLoading"
+          :aria-busy="locationLoading"
+          aria-label="Usar mi ubicación"
+          @click="useMyLocation()"
+        >
+          <span aria-hidden="true">⌖</span>
+          <span class="location-button-label">{{ locationLoading ? 'Buscando…' : 'Usar mi ubicación' }}</span>
+        </button>
         <div class="unit-toggle" aria-label="Unidad de temperatura">
           <button :class="{ chosen: unit === 'C' }" type="button" aria-label="Mostrar Celsius" @click="unit = 'C'">°C</button>
           <button :class="{ chosen: unit === 'F' }" type="button" aria-label="Mostrar Fahrenheit" @click="unit = 'F'">°F</button>
@@ -348,7 +593,11 @@ onMounted(() => loadWeather(city.value))
             <p class="intro">Todo lo que necesitas saber antes de salir.</p>
           </div>
           <div class="location-actions">
-            <div class="location-chip"><span>⌖</span>{{ city.name }}<span v-if="city.country" class="country">{{ city.country }}</span></div>
+            <div class="location-chip">
+              <span>⌖</span>{{ city.name }}
+              <span v-if="city.region" class="location-region">{{ city.region }}</span>
+              <span v-if="city.country" class="country">{{ city.country }}</span>
+            </div>
             <button
               class="favorite-toggle"
               :class="{ 'is-favorite': isFavorite }"
@@ -363,6 +612,8 @@ onMounted(() => loadWeather(city.value))
             </button>
           </div>
         </section>
+
+        <p v-if="locationNotice" class="location-notice" role="status">{{ locationNotice }}</p>
 
         <section class="favorites-section" aria-labelledby="favorites-title">
           <div class="favorites-heading">
@@ -382,7 +633,7 @@ onMounted(() => loadWeather(city.value))
                 <span class="favorite-star" aria-hidden="true">★</span>
                 <span class="favorite-city-copy">
                   <strong>{{ favorite.name }}</strong>
-                  <small>{{ favorite.country || 'Ciudad guardada' }}</small>
+                  <small>{{ [favorite.region, favorite.country].filter(Boolean).join(' · ') || 'Ciudad guardada' }}</small>
                 </span>
                 <span v-if="sameCity(city, favorite) && weather" class="favorite-temperature">
                   {{ displayTemperature(weather.temperature_2m) }}°
@@ -459,6 +710,24 @@ onMounted(() => loadWeather(city.value))
           </article>
         </section>
 
+        <section v-if="!loading && recommendations.length" class="recommendations-section" aria-labelledby="recommendations-title">
+          <div class="section-heading forecast-heading">
+            <div><p class="eyebrow">UN CONSEJO PARA HOY</p><h2 id="recommendations-title">Te recomendamos</h2></div>
+            <span class="recommendation-aside">Según el tiempo actual</span>
+          </div>
+          <div class="recommendations-grid">
+            <article
+              v-for="recommendation in recommendations"
+              :key="recommendation.title"
+              class="recommendation-card"
+              :class="recommendation.tone"
+            >
+              <span class="recommendation-icon" aria-hidden="true">{{ recommendation.icon }}</span>
+              <div><h3>{{ recommendation.title }}</h3><p>{{ recommendation.detail }}</p></div>
+            </article>
+          </div>
+        </section>
+
         <section class="forecast-card hourly-card" aria-labelledby="hourly-title">
           <div class="section-heading forecast-heading">
             <div><p class="eyebrow">LAS PRÓXIMAS HORAS</p><h2 id="hourly-title">El día, hora a hora</h2></div>
@@ -495,7 +764,11 @@ onMounted(() => loadWeather(city.value))
           </div>
         </section>
 
-        <footer class="page-footer"><span>EL TIEMPO, EN SU PUNTO.</span><span>Hecho para mirar al cielo <b>✳</b></span></footer>
+        <footer class="page-footer">
+          <span>EL TIEMPO, EN SU PUNTO.</span>
+          <span class="map-attribution">Lugares © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a></span>
+          <span>Hecho para mirar al cielo <b>✳</b></span>
+        </footer>
       </div>
     </main>
   </div>
@@ -503,6 +776,12 @@ onMounted(() => loadWeather(city.value))
 
 <style>
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+
+@property --weather-tint {
+  syntax: '<color>';
+  inherits: false;
+  initial-value: #f5f7f5;
+}
 
 :root {
   font-family: 'DM Sans', sans-serif;
@@ -521,7 +800,24 @@ body { margin: 0; min-width: 360px; min-height: 100vh; }
 button, input { font: inherit; }
 button { cursor: pointer; }
 a { color: inherit; text-decoration: none; }
-.app-shell { min-height: 100vh; }
+.app-shell {
+  --weather-tint: #f5f7f5;
+  min-height: 100vh;
+  background: linear-gradient(135deg, var(--weather-tint), #f5f7f5 80%);
+  transition: --weather-tint 1.2s ease-in-out;
+}
+.theme-clear-day { --weather-tint: #f7edcf; }
+.theme-clear-night { --weather-tint: #e2e8f5; }
+.theme-cloud-day { --weather-tint: #e5eee6; }
+.theme-cloud-night { --weather-tint: #e3e9ef; }
+.theme-rain-day { --weather-tint: #dce9ef; }
+.theme-rain-night { --weather-tint: #dbe3ee; }
+.theme-storm-day { --weather-tint: #e0e1f0; }
+.theme-storm-night { --weather-tint: #d8dced; }
+.theme-snow-day { --weather-tint: #edf3f5; }
+.theme-snow-night { --weather-tint: #e4e9f2; }
+.theme-fog-day { --weather-tint: #e9efec; }
+.theme-fog-night { --weather-tint: #e5e9ec; }
 
 .sidebar {
   position: fixed; inset: 0 auto 0 0; z-index: 2; display: flex; flex-direction: column;
@@ -550,7 +846,7 @@ a { color: inherit; text-decoration: none; }
 .sidebar-credit { margin: 16px 4px 0; color: #9aa59f; font-size: 9px; }
 .sidebar-credit strong { color: #60766a; }
 
-.main-content { min-height: 100vh; margin-left: 246px; }
+.main-content { min-height: 100vh; margin-left: 246px; background: transparent; }
 .topbar { height: 74px; display: flex; align-items: center; gap: 20px; padding: 0 clamp(28px, 5vw, 72px); border-bottom: 1px solid #e8eeea; background: rgba(251, 252, 250, .85); }
 .breadcrumb { display: flex; align-items: center; gap: 11px; white-space: nowrap; font-size: 12px; }
 .breadcrumb > span:first-child { color: #9aa59f; font-size: 9px; font-weight: 700; letter-spacing: 1.1px; }
@@ -571,6 +867,10 @@ kbd { padding: 2px 6px; border: 1px solid #e8eeea; border-radius: 4px; color: #a
 .option-copy small { overflow: hidden; color: #99a59d; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .option-arrow { color: #9bab9f; font-size: 13px; }
 .city-message { margin: 0; padding: 13px 10px; color: #86958c; font-size: 11px; }
+.location-button { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid #e5ebe6; border-radius: 9px; color: #4b705b; background: #fbfcfa; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.location-button:hover:not(:disabled) { border-color: #cfe1d4; background: #f0f6f1; }
+.location-button > span { color: #70a887; font-size: 15px; }
+.location-button:disabled { cursor: wait; opacity: .65; }
 .unit-toggle { display: flex; padding: 3px; border: 1px solid #e5ebe6; border-radius: 8px; background: #fff; }
 .unit-toggle button { width: 34px; height: 28px; border: 0; border-radius: 5px; color: #87958d; background: transparent; font-size: 11px; }
 .unit-toggle button.chosen { color: #326d50; background: #eaf4ed; font-weight: 700; }
@@ -584,6 +884,7 @@ h1 > span:first-child { color: #39765b; }
 .intro { margin: 0; color: #84938b; font-size: 13px; }
 .location-chip { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; padding: 8px 11px; border: 1px solid #e6ece7; border-radius: 20px; background: #fbfcfa; color: #4b6255; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .location-chip > span:first-child { color: #70a887; font-size: 15px; }
+.location-region { max-width: 180px; overflow: hidden; padding-left: 8px; border-left: 1px solid #e4e9e5; color: #84938b; font-size: 10px; font-weight: 400; text-overflow: ellipsis; }
 .country { padding-left: 8px; border-left: 1px solid #e4e9e5; color: #9aa69e; font-size: 10px; font-weight: 400; }
 .location-actions { display: flex; align-items: center; gap: 9px; }
 .favorite-toggle { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; padding: 8px 11px; border: 1px solid #e6ece7; border-radius: 20px; color: #5f7568; background: #fbfcfa; font-size: 10px; font-weight: 600; white-space: nowrap; }
@@ -611,6 +912,7 @@ h1 > span:first-child { color: #39765b; }
 .favorites-empty { margin: 0; color: #8d9992; font-size: 11px; }
 .favorites-error { margin: 0; color: #9c4a34; font-size: 11px; }
 .favorite-toggle:focus-visible, .favorite-city:focus-visible, .favorite-remove:focus-visible { outline: 2px solid #77a88a; outline-offset: -2px; }
+.location-notice { margin: -12px 0 17px; color: #718477; font-size: 11px; line-height: 1.5; }
 .error-banner { margin: 0 0 18px; padding: 11px 14px; border: 1px solid #f1d2c8; border-radius: 9px; color: #9c4a34; background: #fff5f1; font-size: 12px; }
 .overview-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(300px, .9fr); gap: 16px; }
 .current-card { position: relative; min-height: 285px; overflow: hidden; padding: 23px 26px 0; border-radius: 16px; background: #e4f2e8; }
@@ -664,6 +966,18 @@ h1 > span:first-child { color: #39765b; }
 .detail-caption { color: #a1aaa4; font-size: 9px; }
 
 .forecast-card { margin-top: 17px; padding: 21px 24px; }
+.recommendations-section { margin-top: 17px; padding: 21px 24px; border: 1px solid #e8eeea; border-radius: 15px; background: #fcfdfb; }
+.recommendations-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+.recommendation-card { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 12px; border: 1px solid #edf1ed; border-radius: 10px; background: #fff; }
+.recommendation-icon { display: grid; width: 30px; height: 30px; flex: 0 0 auto; place-items: center; border-radius: 9px; color: #5d8c6c; background: #edf5ee; font-size: 16px; }
+.recommendation-card h3 { margin: 1px 0 4px; color: #385044; font: 700 11px Manrope, sans-serif; }
+.recommendation-card p { margin: 0; color: #829087; font-size: 9px; line-height: 1.55; }
+.rain-tip .recommendation-icon, .wind-tip .recommendation-icon { color: #5d83a4; background: #edf3f8; }
+.sun-tip .recommendation-icon, .heat-tip .recommendation-icon { color: #a77c37; background: #fbf3e5; }
+.cold-tip .recommendation-icon { color: #6684a8; background: #edf2f8; }
+.humidity-tip .recommendation-icon { color: #6688a1; background: #edf4f7; }
+.outdoor-tip .recommendation-icon { color: #5d8c6c; background: #edf5ee; }
+.recommendation-aside { color: #8d9992; font-size: 10px; }
 .forecast-heading { margin-bottom: 15px; }
 .section-aside, .week-note { display: flex; align-items: center; gap: 7px; color: #8d9992; font-size: 10px; }
 .rain-key { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #82a9c8; }
@@ -689,8 +1003,10 @@ h1 > span:first-child { color: #39765b; }
 .week-high { color: #334d3e; }
 .temp-track { position: relative; height: 4px; overflow: hidden; border-radius: 5px; background: #edf0e9; }
 .temp-track span { position: absolute; top: 0; height: 100%; border-radius: 5px; background: linear-gradient(90deg, #b8d7a1, #efc473); }
-.page-footer { display: flex; justify-content: space-between; margin-top: 21px; color: #a4ada7; font-size: 8px; font-weight: 600; letter-spacing: 1px; }
+.page-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 7px; margin-top: 21px; color: #a4ada7; font-size: 8px; font-weight: 600; letter-spacing: 1px; }
 .page-footer span:last-child { font-size: 9px; font-weight: 400; letter-spacing: 0; }
+.page-footer .map-attribution { font-size: 9px; font-weight: 400; letter-spacing: 0; }
+.page-footer a { color: #7d8f83; text-decoration: underline; }
 .page-footer b { margin-left: 5px; color: #76a783; font-size: 13px; vertical-align: -1px; }
 
 @media (min-width: 1500px) {
@@ -701,11 +1017,16 @@ h1 > span:first-child { color: #39765b; }
 @media (max-width: 1050px) {
   .sidebar { width: 210px; padding-right: 17px; padding-left: 17px; }
   .main-content { margin-left: 210px; }
-  .topbar { padding-right: 28px; padding-left: 28px; }
+  .topbar { gap: 12px; padding-right: 28px; padding-left: 28px; }
+  .search-wrap { width: min(280px, 34vw); }
   .dashboard { padding-right: 28px; padding-left: 28px; }
   .overview-grid { grid-template-columns: minmax(0, 1.2fr) minmax(270px, .9fr); }
   .weather-art { right: -15px; transform: scale(.85); transform-origin: center right; }
+  .recommendations-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .week-row { grid-template-columns: 60px 48px 27px minmax(75px, 1fr) 47px 30px minmax(45px, .8fr) 30px; gap: 6px; }
+}
+@media (max-width: 900px) {
+  .breadcrumb { display: none; }
 }
 @media (max-width: 780px) {
   .sidebar { position: static; width: 100%; height: auto; overflow: visible; flex-direction: row; align-items: center; padding: 12px 20px; border-right: 0; border-bottom: 1px solid #e8eeea; }
@@ -739,6 +1060,8 @@ h1 > span:first-child { color: #39765b; }
   .nav-icon { display: none; }
   .topbar { gap: 9px; padding: 0 14px; }
   .search-form { height: 36px; }
+  .location-button { gap: 0; padding: 7px; }
+  .location-button-label { display: none; }
   .unit-toggle button { width: 30px; }
   .dashboard { padding: 25px 14px 18px; }
   .greeting-row { align-items: flex-start; }
@@ -750,6 +1073,7 @@ h1 > span:first-child { color: #39765b; }
   .favorites-section { padding: 14px 12px; }
   .favorite-item { min-width: 145px; }
   .location-chip { gap: 5px; padding: 7px 8px; font-size: 10px; }
+  .location-region { max-width: 80px; padding-left: 5px; }
   .country { display: none; }
   .current-card { min-height: 256px; padding: 20px 18px 0; }
   .weather-art { top: 22px; right: -36px; transform: scale(.72); }
@@ -757,6 +1081,9 @@ h1 > span:first-child { color: #39765b; }
   .temperature { font-size: 68px; }
   .temperature > span { font-size: 19px; vertical-align: 20px; }
   .details-card, .forecast-card { padding: 18px 15px; }
+  .recommendations-section { padding: 18px 15px; }
+  .recommendations-grid { grid-template-columns: 1fr; }
+  .recommendation-aside { max-width: 84px; line-height: 1.5; text-align: right; }
   .detail-list { grid-template-columns: 1fr 1fr; }
   .detail-item { min-height: 57px; }
   .section-aside { max-width: 96px; line-height: 1.5; text-align: right; }
