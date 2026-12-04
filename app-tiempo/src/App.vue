@@ -65,7 +65,7 @@ const recommendationMetrics = computed(() => ({
   rainProbability: hourly.value[0]?.precipitation ?? daily.value[0]?.precipitation ?? 0,
   windSpeed: weather.value?.wind_speed_10m ?? 0,
   windGusts: weather.value?.wind_gusts_10m ?? 0,
-  humidity: weather.value?.relative_humidity_2m ?? 0,
+  humidity: weather.value?.relative_humidity_2m,
   uvIndex: weather.value?.uv_index ?? 0,
 }))
 let suggestionTimer
@@ -128,6 +128,7 @@ watch(favoriteCities, (cities) => {
 }, { deep: true })
 
 const conditionFor = (code) => {
+  if (code == null) return { label: '—', icon: '' }
   if (code === 0) return { label: 'Despejado', icon: '☀️' }
   if (code === 1) return { label: 'Mayormente despejado', icon: '🌤️' }
   if (code === 2) return { label: 'Parcialmente nublado', icon: '⛅' }
@@ -144,11 +145,14 @@ const todayLabel = computed(() =>
   new Intl.DateTimeFormat('es-ES', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date()),
 )
 const displayTemperature = (value) => {
-  if (value == null) return '--'
+  if (!Number.isFinite(value)) return '—'
   return Math.round(unit.value === 'F' ? (value * 9) / 5 + 32 : value)
 }
+const formatPercent = (value) => Number.isFinite(value) ? `${value}%` : '—'
 const temperatureUnit = computed(() => `°${unit.value}`)
-const currentCondition = computed(() => conditionFor(weather.value?.weather_code ?? 1))
+const currentCondition = computed(() => weather.value
+  ? conditionFor(weather.value.weather_code)
+  : { label: '—', icon: '' })
 const weatherKind = computed(() => {
   const code = weather.value?.weather_code
   if (code === 0) return 'clear'
@@ -202,7 +206,7 @@ const recommendations = computed(() => {
   ) {
     tips.push({ icon: '✳', title: 'Buen día para salir', detail: 'El tiempo acompaña para caminar o hacer deporte al aire libre.', tone: 'outdoor-tip' })
   }
-  if (tips.length < 2) {
+  if (tips.length < 2 && Number.isFinite(humidity)) {
     const humidityTip = humidity >= 80
       ? { title: 'Humedad elevada', detail: 'Elige ropa transpirable y mantente hidratado.' }
       : humidity <= 35
@@ -214,28 +218,61 @@ const recommendations = computed(() => {
   return tips.slice(0, 4)
 })
 const windDirection = computed(() => {
+  if (!Number.isFinite(weather.value?.wind_direction_10m)) return '—'
   const directions = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO']
-  return directions[Math.round((weather.value?.wind_direction_10m ?? 0) / 45) % 8]
+  const index = ((Math.round(weather.value.wind_direction_10m / 45) % 8) + 8) % 8
+  return directions[index]
 })
 const hourlyForecast = computed(() => hourly.value.slice(0, 8))
 const weekForecast = computed(() => daily.value.slice(0, 7))
 
+function toValidDate(value, includeTime = false) {
+  if (
+    value == null
+    || (typeof value !== 'string' && typeof value !== 'number' && !(value instanceof Date))
+    || (typeof value === 'string' && !value.trim())
+  ) return null
+
+  try {
+    const date = value instanceof Date
+      ? new Date(value.getTime())
+      : new Date(includeTime ? `${value}T12:00:00` : value)
+    return Number.isNaN(date.getTime()) ? null : date
+  } catch {
+    return null
+  }
+}
+
+function formatDate(date, options) {
+  if (!date) return '—'
+  try {
+    return new Intl.DateTimeFormat('es-ES', options).format(date)
+  } catch {
+    return '—'
+  }
+}
+
 function formatHour(value) {
-  return new Intl.DateTimeFormat('es-ES', { hour: '2-digit', minute: '2-digit' }).format(new Date(value))
+  return formatDate(toValidDate(value), { hour: '2-digit', minute: '2-digit' })
 }
 
 function formatDay(value, index) {
+  const date = toValidDate(value, true)
+  if (!date) return '—'
   if (index === 0) return 'Hoy'
-  return new Intl.DateTimeFormat('es-ES', { weekday: 'short' }).format(new Date(`${value}T12:00:00`))
+  return formatDate(date, { weekday: 'short' })
 }
 
 function formatShortDate(value) {
-  return new Intl.DateTimeFormat('es-ES', { day: 'numeric', month: 'short' }).format(new Date(`${value}T12:00:00`))
+  return formatDate(toValidDate(value, true), { day: 'numeric', month: 'short' })
 }
 
 function temperatureRange(day) {
   const lowest = daily.value[0]?.min ?? day.min
   const highest = daily.value[0]?.max ?? day.max
+  if (!Number.isFinite(day.min) || !Number.isFinite(day.max) || !Number.isFinite(lowest) || !Number.isFinite(highest)) {
+    return { left: '0%', width: '0%' }
+  }
   const span = Math.max(1, highest - lowest)
   return {
     left: `${Math.min(100, Math.max(0, ((day.min - lowest) / span) * 100))}%`,
@@ -287,7 +324,12 @@ function saveSelectedCity(location) {
   }
 }
 
+const lastRequestedLocation = ref(null)
+const lastRequestPersist = ref(true)
+
 async function loadWeather(location, { persist = true } = {}) {
+  lastRequestedLocation.value = { ...location }
+  lastRequestPersist.value = persist
   loading.value = true
   error.value = ''
   try {
@@ -303,23 +345,66 @@ async function loadWeather(location, { persist = true } = {}) {
     const response = await fetch(`https://api.open-meteo.com/v1/forecast?${params}`)
     if (!response.ok) throw new Error('No se pudieron cargar los datos meteorológicos.')
     const data = await response.json()
-    const currentHour = data.hourly.time.findIndex((time) => time >= data.current.time)
-    weather.value = data.current
-    hourly.value = data.hourly.time.slice(currentHour, currentHour + 8).map((time, index) => ({
+    const hourlyData = data?.hourly
+    const dailyData = data?.daily
+    const currentFields = [
+      'temperature_2m',
+      'relative_humidity_2m',
+      'apparent_temperature',
+      'is_day',
+      'precipitation',
+      'weather_code',
+      'wind_speed_10m',
+      'wind_direction_10m',
+      'wind_gusts_10m',
+      'uv_index',
+    ]
+    const hourlyFields = ['temperature_2m', 'precipitation_probability', 'weather_code']
+    const dailyFields = [
+      'weather_code',
+      'temperature_2m_max',
+      'temperature_2m_min',
+      'precipitation_probability_max',
+      'sunrise',
+      'sunset',
+    ]
+    const isComplete = data?.current
+      && typeof data.current === 'object'
+      && !Array.isArray(data.current)
+      && typeof data.current.time === 'string'
+      && currentFields.every((field) => Object.prototype.hasOwnProperty.call(data.current, field))
+      && Array.isArray(hourlyData?.time)
+      && hourlyData.time.length > 0
+      && hourlyFields.every((field) =>
+        Array.isArray(hourlyData[field]) && hourlyData[field].length === hourlyData.time.length)
+      && Array.isArray(dailyData?.time)
+      && dailyData.time.length > 0
+      && dailyFields.every((field) =>
+        Array.isArray(dailyData[field]) && dailyData[field].length === dailyData.time.length)
+    if (!isComplete) throw new Error('La respuesta meteorológica está incompleta. Inténtalo de nuevo.')
+
+    const currentHour = hourlyData.time.findIndex((time) => time >= data.current.time)
+    if (currentHour < 0) throw new Error('No se encontró el pronóstico horario actual. Inténtalo de nuevo.')
+
+    const nextHourly = hourlyData.time.slice(currentHour, currentHour + 8).map((time, index) => ({
       time,
-      temperature: data.hourly.temperature_2m[currentHour + index],
-      precipitation: data.hourly.precipitation_probability[currentHour + index],
-      code: data.hourly.weather_code[currentHour + index],
+      temperature: hourlyData.temperature_2m[currentHour + index],
+      precipitation: hourlyData.precipitation_probability[currentHour + index],
+      code: hourlyData.weather_code[currentHour + index],
     }))
-    daily.value = data.daily.time.map((date, index) => ({
+    const nextDaily = dailyData.time.map((date, index) => ({
       date,
-      code: data.daily.weather_code[index],
-      max: data.daily.temperature_2m_max[index],
-      min: data.daily.temperature_2m_min[index],
-      precipitation: data.daily.precipitation_probability_max[index],
-      sunrise: data.daily.sunrise[index],
-      sunset: data.daily.sunset[index],
+      code: dailyData.weather_code[index],
+      max: dailyData.temperature_2m_max[index],
+      min: dailyData.temperature_2m_min[index],
+      precipitation: dailyData.precipitation_probability_max[index],
+      sunrise: dailyData.sunrise[index],
+      sunset: dailyData.sunset[index],
     }))
+
+    weather.value = data.current
+    hourly.value = nextHourly
+    daily.value = nextDaily
     city.value = location
     if (persist) saveSelectedCity(location)
     return true
@@ -328,6 +413,12 @@ async function loadWeather(location, { persist = true } = {}) {
     return false
   } finally {
     loading.value = false
+  }
+}
+
+async function retryWeather() {
+  if (lastRequestedLocation.value) {
+    await loadWeather(lastRequestedLocation.value, { persist: lastRequestPersist.value })
   }
 }
 
@@ -464,6 +555,7 @@ async function searchCity() {
   }
   loading.value = true
   error.value = ''
+  lastRequestedLocation.value = null
   try {
     const params = new URLSearchParams({ name: query, count: '1', language: 'es', format: 'json' })
     const response = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${params}`)
@@ -649,7 +741,10 @@ onMounted(() => {
           </div>
         </section>
 
-        <p v-if="error" class="error-banner" role="alert">{{ error }}</p>
+        <div v-if="error" class="error-banner" role="alert">
+          <span>{{ error }}</span>
+          <button v-if="lastRequestedLocation" type="button" @click="retryWeather">Reintentar</button>
+        </div>
 
         <section class="overview-grid" aria-label="Tiempo actual">
           <article class="current-card">
@@ -663,7 +758,7 @@ onMounted(() => {
                 <div class="temperature">{{ loading ? '—' : displayTemperature(weather?.temperature_2m) }}<span>{{ temperatureUnit }}</span></div>
                 <p class="feels-like">Sensación térmica <strong>{{ loading ? '—' : `${displayTemperature(weather?.apparent_temperature)}${temperatureUnit}` }}</strong></p>
               </div>
-              <div class="weather-art" :class="{ 'weather-art-night': weather?.is_day === 0 }" aria-hidden="true">
+              <div v-if="weather && currentCondition.icon" class="weather-art" :class="{ 'weather-art-night': weather?.is_day === 0 }" aria-hidden="true">
                 <span class="sun-halo"></span>
                 <span class="sun-core">{{ currentCondition.icon }}</span>
                 <span class="cloud cloud-back"></span>
@@ -676,7 +771,7 @@ onMounted(() => {
               <span>Máx. <strong>{{ loading ? '—' : `${displayTemperature(daily[0]?.max)}${temperatureUnit}` }}</strong></span>
               <i></i>
               <span>Mín. <strong>{{ loading ? '—' : `${displayTemperature(daily[0]?.min)}${temperatureUnit}` }}</strong></span>
-              <span class="footer-condition">{{ currentCondition.label }}</span>
+              <span class="footer-condition">{{ loading ? '—' : currentCondition.label }}</span>
             </div>
           </article>
 
@@ -688,17 +783,17 @@ onMounted(() => {
             <div class="detail-list">
               <div class="detail-item">
                 <span class="detail-icon humidity">◌</span><span class="detail-name">Humedad</span>
-                <strong>{{ loading ? '—' : `${weather?.relative_humidity_2m}%` }}</strong>
+                <strong>{{ loading || !Number.isFinite(weather?.relative_humidity_2m) ? '—' : `${weather.relative_humidity_2m}%` }}</strong>
                 <span class="detail-caption">en el ambiente</span>
               </div>
               <div class="detail-item">
                 <span class="detail-icon wind">↗</span><span class="detail-name">Viento</span>
-                <strong>{{ loading ? '—' : `${Math.round(weather?.wind_speed_10m)} km/h` }}</strong>
-                <span class="detail-caption">{{ windDirection }} · suave</span>
+                <strong>{{ loading || !Number.isFinite(weather?.wind_speed_10m) ? '—' : `${Math.round(weather.wind_speed_10m)} km/h` }}</strong>
+                <span class="detail-caption">{{ weather ? `${windDirection} · suave` : '—' }}</span>
               </div>
               <div class="detail-item">
                 <span class="detail-icon rain">⌁</span><span class="detail-name">Lluvia</span>
-                <strong>{{ loading ? '—' : `${daily[0]?.precipitation ?? 0}%` }}</strong>
+                <strong>{{ loading || !weather ? '—' : formatPercent(daily[0]?.precipitation) }}</strong>
                 <span class="detail-caption">probabilidad hoy</span>
               </div>
               <div class="detail-item">
@@ -739,7 +834,7 @@ onMounted(() => {
               <span class="hour-time">{{ index === 0 ? 'Ahora' : formatHour(hour.time) }}</span>
               <span class="hour-icon">{{ conditionFor(hour.code).icon }}</span>
               <strong class="hour-temp">{{ displayTemperature(hour.temperature) }}°</strong>
-              <span class="hour-rain"><span class="rain-key"></span>{{ hour.precipitation ?? 0 }}%</span>
+              <span class="hour-rain"><span class="rain-key"></span>{{ formatPercent(hour.precipitation) }}</span>
             </div>
           </div>
         </section>
@@ -756,7 +851,7 @@ onMounted(() => {
               <span class="week-date">{{ formatShortDate(day.date) }}</span>
               <span class="week-icon">{{ conditionFor(day.code).icon }}</span>
               <span class="week-condition">{{ conditionFor(day.code).label }}</span>
-              <span class="week-rain"><span class="rain-key"></span>{{ day.precipitation ?? 0 }}%</span>
+              <span class="week-rain"><span class="rain-key"></span>{{ formatPercent(day.precipitation) }}</span>
               <span class="week-low">{{ displayTemperature(day.min) }}°</span>
               <div class="temp-track"><span :style="temperatureRange(day)"></span></div>
               <strong class="week-high">{{ displayTemperature(day.max) }}°</strong>
@@ -913,7 +1008,10 @@ h1 > span:first-child { color: #39765b; }
 .favorites-error { margin: 0; color: #9c4a34; font-size: 11px; }
 .favorite-toggle:focus-visible, .favorite-city:focus-visible, .favorite-remove:focus-visible { outline: 2px solid #77a88a; outline-offset: -2px; }
 .location-notice { margin: -12px 0 17px; color: #718477; font-size: 11px; line-height: 1.5; }
-.error-banner { margin: 0 0 18px; padding: 11px 14px; border: 1px solid #f1d2c8; border-radius: 9px; color: #9c4a34; background: #fff5f1; font-size: 12px; }
+.error-banner { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 0 0 18px; padding: 11px 14px; border: 1px solid #f1d2c8; border-radius: 9px; color: #9c4a34; background: #fff5f1; font-size: 12px; }
+.error-banner button { flex: 0 0 auto; padding: 6px 10px; border: 1px solid #e8b6a7; border-radius: 7px; color: #8e402d; background: #fff; font-size: 11px; font-weight: 600; }
+.error-banner button:hover { background: #fffaf8; }
+.error-banner button:focus-visible { outline: 2px solid #b75e48; outline-offset: 2px; }
 .overview-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(300px, .9fr); gap: 16px; }
 .current-card { position: relative; min-height: 285px; overflow: hidden; padding: 23px 26px 0; border-radius: 16px; background: #e4f2e8; }
 .card-topline { position: relative; z-index: 1; display: flex; justify-content: space-between; align-items: center; }
