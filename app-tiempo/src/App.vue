@@ -74,6 +74,11 @@ const recommendationMetrics = computed(() => ({
 }))
 let suggestionTimer
 let suggestionRequestId = 0
+let citySearchRequestId = 0
+let locationRequestId = 0
+let weatherRequestId = 0
+let activeWeatherController = null
+let activeWeatherTimeout = null
 
 function cityKey(name) {
   return name.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es')
@@ -321,7 +326,14 @@ watch(search, (value) => {
   }, 300)
 })
 
-onBeforeUnmount(() => clearTimeout(suggestionTimer))
+onBeforeUnmount(() => {
+  clearTimeout(suggestionTimer)
+  citySearchRequestId += 1
+  locationRequestId += 1
+  weatherRequestId += 1
+  clearTimeout(activeWeatherTimeout)
+  activeWeatherController?.abort()
+})
 
 function saveSelectedCity(location) {
   try {
@@ -337,6 +349,18 @@ const lastRequestedLocation = ref(null)
 const lastRequestPersist = ref(true)
 
 async function loadWeather(location, { persist = true } = {}) {
+  const requestId = ++weatherRequestId
+  if (activeWeatherTimeout !== null) clearTimeout(activeWeatherTimeout)
+  activeWeatherController?.abort()
+
+  const controller = new AbortController()
+  let timedOut = false
+  const timeoutId = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 10000)
+  activeWeatherController = controller
+  activeWeatherTimeout = timeoutId
   lastRequestedLocation.value = { ...location }
   lastRequestPersist.value = persist
   loading.value = true
@@ -351,7 +375,9 @@ async function loadWeather(location, { persist = true } = {}) {
       timezone: 'auto',
       forecast_days: '7',
     })
-    const response = await fetch(`https://api.open-meteo.com/v1/forecast?${params}`)
+    const response = await fetch(`https://api.open-meteo.com/v1/forecast?${params}`, {
+      signal: controller.signal,
+    })
     if (!response.ok) throw new Error('No se pudieron cargar los datos meteorológicos.')
     const data = await response.json()
     const hourlyData = data?.hourly
@@ -392,8 +418,7 @@ async function loadWeather(location, { persist = true } = {}) {
         Array.isArray(dailyData[field]) && dailyData[field].length === dailyData.time.length)
     if (!isComplete) throw new Error('La respuesta meteorológica está incompleta. Inténtalo de nuevo.')
 
-    const currentHour = hourlyData.time.findIndex((time) => time >= data.current.time)
-    if (currentHour < 0) throw new Error('No se encontró el pronóstico horario actual. Inténtalo de nuevo.')
+    const currentHour = Math.max(0, hourlyData.time.findIndex((time) => time >= data.current.time))
 
     const nextHourly = hourlyData.time.slice(currentHour, currentHour + 8).map((time, index) => ({
       time,
@@ -411,6 +436,8 @@ async function loadWeather(location, { persist = true } = {}) {
       sunset: dailyData.sunset[index],
     }))
 
+    if (requestId !== weatherRequestId) return false
+
     weather.value = data.current
     hourly.value = nextHourly
     daily.value = nextDaily
@@ -418,10 +445,24 @@ async function loadWeather(location, { persist = true } = {}) {
     if (persist) saveSelectedCity(location)
     return true
   } catch (caughtError) {
-    error.value = caughtError instanceof Error ? caughtError.message : 'Ha ocurrido un error al consultar el tiempo.'
+    if (requestId !== weatherRequestId) return false
+    if (timedOut) {
+      error.value = 'La solicitud del tiempo superó los 10 segundos. Comprueba tu conexión e inténtalo de nuevo.'
+    } else if (!controller.signal.aborted) {
+      error.value = caughtError instanceof TypeError
+        ? 'No se pudo conectar con el servicio meteorológico. Comprueba tu conexión e inténtalo de nuevo.'
+        : caughtError instanceof Error
+          ? caughtError.message
+          : 'Ha ocurrido un error al consultar el tiempo.'
+    }
     return false
   } finally {
-    loading.value = false
+    if (requestId === weatherRequestId) {
+      clearTimeout(timeoutId)
+      if (activeWeatherTimeout === timeoutId) activeWeatherTimeout = null
+      if (activeWeatherController === controller) activeWeatherController = null
+      loading.value = false
+    }
   }
 }
 
@@ -432,6 +473,9 @@ async function retryWeather() {
 }
 
 async function selectCity(location) {
+  locationRequestId += 1
+  citySearchRequestId += 1
+  locationLoading.value = false
   suggestionRequestId += 1
   search.value = ''
   suggestions.value = []
@@ -446,7 +490,7 @@ async function selectCity(location) {
   })
 }
 
-async function resolveLocationName(latitude, longitude) {
+async function resolveLocationName(latitude, longitude, requestId = null) {
   try {
     const params = new URLSearchParams({
       lat: latitude,
@@ -492,15 +536,18 @@ async function resolveLocationName(latitude, longitude) {
       geolocated: true,
     }
   } catch (caughtError) {
-    locationNotice.value = caughtError instanceof Error
-      ? `No se pudo identificar la zona exacta: ${caughtError.message}`
-      : 'No se pudo identificar la zona exacta de tu ubicación.'
+    if (requestId === null || requestId === locationRequestId) {
+      locationNotice.value = caughtError instanceof Error
+        ? `No se pudo identificar la zona exacta: ${caughtError.message}`
+        : 'No se pudo identificar la zona exacta de tu ubicación.'
+    }
     return { name: 'Zona cercana', region: '', country: '', geolocated: true }
   }
 }
 
 async function useMyLocation(fallbackToDefault = false) {
   if (locationLoading.value) return
+  const requestId = ++locationRequestId
   locationNotice.value = ''
   locationLoading.value = true
 
@@ -518,13 +565,20 @@ async function useMyLocation(fallbackToDefault = false) {
         timeout: 10000,
       })
     })
-    const location = await resolveLocationName(position.coords.latitude, position.coords.longitude)
+    if (requestId !== locationRequestId) return
+
+    const location = await resolveLocationName(position.coords.latitude, position.coords.longitude, requestId)
+    if (requestId !== locationRequestId) return
+
     const loaded = await loadWeather({ ...location, latitude: position.coords.latitude, longitude: position.coords.longitude })
+    if (requestId !== locationRequestId) return
+
     if (!loaded) {
       locationNotice.value = 'No se pudo consultar el clima de tu ubicación.'
       if (fallbackToDefault) await loadWeather(defaultCity, { persist: false })
     }
   } catch (caughtError) {
+    if (requestId !== locationRequestId) return
     if (caughtError?.code === 1) {
       locationNotice.value = 'Permiso de ubicación denegado. Puedes elegir una ciudad desde el buscador.'
     } else if (caughtError?.code === 3) {
@@ -538,7 +592,7 @@ async function useMyLocation(fallbackToDefault = false) {
     }
     if (fallbackToDefault) await loadWeather(defaultCity, { persist: false })
   } finally {
-    locationLoading.value = false
+    if (requestId === locationRequestId) locationLoading.value = false
   }
 }
 
@@ -562,17 +616,21 @@ async function searchCity() {
     await selectCity(suggestions.value[0])
     return
   }
+  const requestId = ++citySearchRequestId
   loading.value = true
   error.value = ''
   lastRequestedLocation.value = null
   try {
     const params = new URLSearchParams({ name: query, count: '1', language: 'es', format: 'json' })
     const response = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${params}`)
+    if (requestId !== citySearchRequestId) return
     if (!response.ok) throw new Error('No se pudo buscar la ciudad.')
     const data = await response.json()
+    if (requestId !== citySearchRequestId) return
     if (!data.results?.length) throw new Error(`No encontramos "${query}". Prueba con otra ciudad.`)
     await selectCity(data.results[0])
   } catch (caughtError) {
+    if (requestId !== citySearchRequestId) return
     error.value = caughtError instanceof Error ? caughtError.message : 'Ha ocurrido un error al buscar la ciudad.'
     loading.value = false
   }
@@ -581,14 +639,30 @@ async function searchCity() {
 onMounted(() => {
   if (savedCity) {
     if (savedCity.geolocated) {
-      resolveLocationName(savedCity.latitude, savedCity.longitude)
-        .then((location) => loadWeather({ ...savedCity, ...location }))
+      const requestId = ++locationRequestId
+      void resolveLocationName(savedCity.latitude, savedCity.longitude, requestId)
+        .then((location) => {
+          if (requestId !== locationRequestId) return
+          return loadWeather({ ...savedCity, ...location })
+        })
+        .catch((caughtError) => {
+          if (requestId !== locationRequestId) return
+          error.value = caughtError instanceof Error
+            ? caughtError.message
+            : 'No se pudo cargar el tiempo de la ciudad guardada.'
+          loading.value = false
+        })
     } else {
       loadWeather(savedCity)
     }
     return
   }
-  useMyLocation(true)
+  void useMyLocation(true).catch((caughtError) => {
+    locationNotice.value = caughtError instanceof Error
+      ? caughtError.message
+      : 'No se pudo obtener tu ubicación.'
+    locationLoading.value = false
+  })
 })
 </script>
 
