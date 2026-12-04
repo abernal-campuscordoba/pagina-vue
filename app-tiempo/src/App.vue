@@ -5,6 +5,15 @@ const defaultCity = { name: 'Madrid', country: 'España', latitude: 40.4168, lon
 const locationNotice = ref('')
 const locationLoading = ref(false)
 
+function isValidCoordinates(latitude, longitude) {
+  return Number.isFinite(latitude)
+    && latitude >= -90
+    && latitude <= 90
+    && Number.isFinite(longitude)
+    && longitude >= -180
+    && longitude <= 180
+}
+
 function readSelectedCity() {
   try {
     const stored = localStorage.getItem('cielo-selected-city')
@@ -13,12 +22,7 @@ function readSelectedCity() {
     if (
       typeof location?.name !== 'string'
       || !location.name.trim()
-      || !Number.isFinite(location.latitude)
-      || location.latitude < -90
-      || location.latitude > 90
-      || !Number.isFinite(location.longitude)
-      || location.longitude < -180
-      || location.longitude > 180
+      || !isValidCoordinates(location.latitude, location.longitude)
     ) throw new Error('Los datos de la ciudad guardada no son válidos.')
 
     return {
@@ -76,8 +80,14 @@ function cityKey(name) {
 }
 
 function sameCity(first, second) {
+  if (isValidCoordinates(first.latitude, first.longitude) && isValidCoordinates(second.latitude, second.longitude)) {
+    // Con coordenadas presentes, la identidad geográfica prevalece sobre el nombre.
+    return Math.round(first.latitude * 1000) === Math.round(second.latitude * 1000)
+      && Math.round(first.longitude * 1000) === Math.round(second.longitude * 1000)
+  }
+
   return cityKey(first.name) === cityKey(second.name)
-    || (first.latitude === second.latitude && first.longitude === second.longitude)
+    && cityKey(first.country ?? '') === cityKey(second.country ?? '')
 }
 
 function readFavoriteCities() {
@@ -90,8 +100,7 @@ function readFavoriteCities() {
         !candidate
         || typeof candidate.name !== 'string'
         || !candidate.name.trim()
-        || !Number.isFinite(candidate.latitude)
-        || !Number.isFinite(candidate.longitude)
+        || !isValidCoordinates(candidate.latitude, candidate.longitude)
       ) return cities
 
       const location = {
@@ -602,14 +611,14 @@ onMounted(() => {
         v-for="popularCity in popularCities"
         :key="popularCity.name"
         class="saved-city"
-        :class="{ selected: city.name === popularCity.name }"
-        :aria-pressed="city.name === popularCity.name"
+        :class="{ selected: sameCity(city, popularCity) }"
+        :aria-pressed="sameCity(city, popularCity)"
         type="button"
         @click="selectCity(popularCity)"
       >
         <span class="city-pin">●</span>
         <span class="saved-city-name">{{ popularCity.name }}</span>
-        <span v-if="city.name === popularCity.name && weather" class="saved-city-temp">{{ displayTemperature(weather.temperature_2m) }}°</span>
+        <span v-if="sameCity(city, popularCity) && weather" class="saved-city-temp">{{ displayTemperature(weather.temperature_2m) }}°</span>
       </button>
       <p class="sidebar-note">Busca cualquier ciudad del mundo para consultar su tiempo.</p>
 
@@ -648,7 +657,7 @@ onMounted(() => {
               class="city-option"
               type="button"
               role="option"
-              :aria-selected="city.name === option.name && city.country === option.country"
+              :aria-selected="sameCity(city, option)"
               @click="selectCity(option)"
             >
               <span class="option-pin">⌖</span>
