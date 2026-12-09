@@ -239,6 +239,21 @@ const windDirection = computed(() => {
 })
 const hourlyForecast = computed(() => hourly.value.slice(0, 8))
 const weekForecast = computed(() => daily.value.slice(0, 7))
+const weeklyTemperatureBounds = computed(() => {
+  const minima = daily.value.map((day) => day.min).filter(Number.isFinite)
+  const maxima = daily.value.map((day) => day.max).filter(Number.isFinite)
+  if (!minima.length || !maxima.length) return { min: 0, max: 1 }
+  return { min: Math.min(...minima), max: Math.max(...maxima) }
+})
+
+function windDescription(speed) {
+  if (!Number.isFinite(speed)) return '—'
+  if (speed < 1) return 'calma'
+  if (speed < 20) return 'suave'
+  if (speed < 40) return 'moderado'
+  if (speed < 60) return 'fuerte'
+  return 'muy fuerte'
+}
 
 function toValidDate(value, includeTime = false) {
   if (
@@ -282,15 +297,17 @@ function formatShortDate(value) {
 }
 
 function temperatureRange(day) {
-  const lowest = daily.value[0]?.min ?? day.min
-  const highest = daily.value[0]?.max ?? day.max
-  if (!Number.isFinite(day.min) || !Number.isFinite(day.max) || !Number.isFinite(lowest) || !Number.isFinite(highest)) {
+  const { min, max } = weeklyTemperatureBounds.value
+  if (!Number.isFinite(day.min) || !Number.isFinite(day.max)) {
     return { left: '0%', width: '0%' }
   }
-  const span = Math.max(1, highest - lowest)
+  const span = max > min ? max - min : 1
+  const left = Math.min(100, Math.max(0, ((day.min - min) / span) * 100))
+  const availableWidth = 100 - left
+  const dayWidth = Math.min(100, Math.max(0, ((day.max - day.min) / span) * 100))
   return {
-    left: `${Math.min(100, Math.max(0, ((day.min - lowest) / span) * 100))}%`,
-    width: `${Math.max(20, Math.min(100, ((day.max - day.min) / span) * 100))}%`,
+    left: `${left}%`,
+    width: `${Math.min(availableWidth, Math.max(20, dayWidth))}%`,
   }
 }
 
@@ -872,7 +889,7 @@ onMounted(() => {
               <div class="detail-item">
                 <span class="detail-icon wind">↗</span><span class="detail-name">Viento</span>
                 <strong>{{ loading || !Number.isFinite(weather?.wind_speed_10m) ? '—' : `${Math.round(weather.wind_speed_10m)} km/h` }}</strong>
-                <span class="detail-caption">{{ weather ? `${windDirection} · suave` : '—' }}</span>
+                <span class="detail-caption">{{ weather ? `${windDirection} · ${windDescription(weather.wind_speed_10m)}` : '—' }}</span>
               </div>
               <div class="detail-item">
                 <span class="detail-icon rain">⌁</span><span class="detail-name">Lluvia</span>
