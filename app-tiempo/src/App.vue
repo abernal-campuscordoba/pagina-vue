@@ -19,25 +19,38 @@ function readSelectedCity() {
     const stored = localStorage.getItem('cielo-selected-city')
     if (!stored) return null
     const location = JSON.parse(stored)
+    const name = typeof location?.name === 'string' ? location.name.trim() : ''
+    const geolocated = location?.geolocated === true || name === 'Mi ubicación'
     if (
-      typeof location?.name !== 'string'
-      || !location.name.trim()
+      (!name && !geolocated)
       || !isValidCoordinates(location.latitude, location.longitude)
     ) throw new Error('Los datos de la ciudad guardada no son válidos.')
 
     return {
-      name: location.name.trim(),
+      name: name || 'Mi ubicación',
       country: typeof location.country === 'string' ? location.country : '',
       region: typeof location.region === 'string' ? location.region : '',
       latitude: location.latitude,
       longitude: location.longitude,
-      geolocated: location.geolocated === true || location.name === 'Mi ubicación',
+      geolocated,
     }
   } catch (caughtError) {
     locationNotice.value = caughtError instanceof Error
       ? `No se pudo recuperar la ciudad guardada: ${caughtError.message}`
       : 'No se pudo recuperar la ciudad guardada.'
     return null
+  }
+}
+
+function readTemperatureUnit() {
+  try {
+    const stored = localStorage.getItem('cielo-unit')
+    return stored === 'C' || stored === 'F' ? stored : 'C'
+  } catch (caughtError) {
+    locationNotice.value = caughtError instanceof Error
+      ? `No se pudo recuperar la unidad guardada: ${caughtError.message}`
+      : 'No se pudo recuperar la unidad guardada.'
+    return 'C'
   }
 }
 
@@ -62,7 +75,7 @@ const searching = ref(false)
 const searchError = ref('')
 const loading = ref(true)
 const error = ref('')
-const unit = ref('C')
+const unit = ref(readTemperatureUnit())
 const recommendationMetrics = computed(() => ({
   temperature: weather.value?.temperature_2m,
   precipitation: weather.value?.precipitation ?? 0,
@@ -82,6 +95,11 @@ let activeWeatherTimeout = null
 
 function cityKey(name) {
   return name.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es')
+}
+
+function hasResolvedLocationName(location) {
+  const name = typeof location.name === 'string' ? cityKey(location.name) : ''
+  return Boolean(name) && name !== cityKey('Mi ubicación') && name !== cityKey('Zona cercana')
 }
 
 function sameCity(first, second) {
@@ -140,6 +158,16 @@ watch(favoriteCities, (cities) => {
       : 'No se pudieron guardar los favoritos.'
   }
 }, { deep: true })
+
+watch(unit, (value) => {
+  try {
+    localStorage.setItem('cielo-unit', value)
+  } catch (caughtError) {
+    locationNotice.value = caughtError instanceof Error
+      ? `No se pudo guardar la unidad: ${caughtError.message}`
+      : 'No se pudo guardar la unidad.'
+  }
+})
 
 const conditionFor = (code) => {
   if (code == null) return { label: '—', icon: '' }
@@ -558,7 +586,7 @@ async function resolveLocationName(latitude, longitude, requestId = null) {
         ? `No se pudo identificar la zona exacta: ${caughtError.message}`
         : 'No se pudo identificar la zona exacta de tu ubicación.'
     }
-    return { name: 'Zona cercana', region: '', country: '', geolocated: true }
+    return null
   }
 }
 
@@ -584,9 +612,15 @@ async function useMyLocation(fallbackToDefault = false) {
     })
     if (requestId !== locationRequestId) return
 
-    const location = await resolveLocationName(position.coords.latitude, position.coords.longitude, requestId)
+    const resolvedLocation = await resolveLocationName(position.coords.latitude, position.coords.longitude, requestId)
     if (requestId !== locationRequestId) return
 
+    const location = resolvedLocation ?? {
+      name: 'Mi ubicación',
+      region: '',
+      country: '',
+      geolocated: true,
+    }
     const loaded = await loadWeather({ ...location, latitude: position.coords.latitude, longitude: position.coords.longitude })
     if (requestId !== locationRequestId) return
 
@@ -656,11 +690,17 @@ async function searchCity() {
 onMounted(() => {
   if (savedCity) {
     if (savedCity.geolocated) {
+      if (hasResolvedLocationName(savedCity)) {
+        void loadWeather(savedCity)
+        return
+      }
+
       const requestId = ++locationRequestId
       void resolveLocationName(savedCity.latitude, savedCity.longitude, requestId)
         .then((location) => {
           if (requestId !== locationRequestId) return
-          return loadWeather({ ...savedCity, ...location })
+          if (!location && savedCity.name === 'Mi ubicación') saveSelectedCity(savedCity)
+          return loadWeather(location ? { ...savedCity, ...location } : savedCity)
         })
         .catch((caughtError) => {
           if (requestId !== locationRequestId) return
